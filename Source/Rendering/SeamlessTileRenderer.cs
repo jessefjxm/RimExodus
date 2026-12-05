@@ -673,46 +673,34 @@ namespace RimExodus
                     if (!NearDrawn(x, z, 8)) continue;
                     var cell = new IntVec3(x, 0, z);
                     // 材质只在重算空洞集合时算一次：逐帧每格做一次环扫描是 1.3M 次查表（2026-12-04 卡顿根因）
-                    var cellMaterial = BackdropMaterialFor(cell);
-                    // 2026-12-05 最终版：**水缝也用固体水色补**。真实水面材质没有水深 RT 会渲染成纯黑；
-                    // 直接跳过则这些格（所有地图方形之外的投影残差楔形带）退回虚空——用户明确要求
-                    // "视野内不得出现任何虚空"。这里用 MatBases.SolidColor 克隆出的深水近似色 quad，
-                    // 不依赖任何 RT，颜色跟随深水，视觉上是水面而不是黑洞。
-                    if (cellMaterial == null || IsWaterMaterial(cellMaterial))
-                        cellMaterial = WaterSolidMaterial;
+                    var cellDef = BackdropDefFor(cell);
+                    var cellMaterial = cellDef != null ? BackdropMaterialForDef(cellDef) : null;
+                    // 2026-12-05：**水缝不再退固体水色**。上一版把"水面材质画出来是黑"当成材质不可用，
+                    // 真因是补画几何用了 plane10（物空间 UV），水面 shader 的 roughFade/反射 UV 落到
+                    // 物空间的固定点才发黑；改成世界坐标网格后水面材质就是正常海水（见 EmitBackdropMeshes）。
+                    if (cellMaterial == null) cellMaterial = material;
                     if (cellMaterial == null) continue;
                     backdropCells.Add(cell);
                     backdropMaterials.Add(cellMaterial);
+                    backdropDefs.Add(cellDef);
                 }
+
+                EmitBackdropMeshes();
             }
 
-            if (backdropCells.Count == 0) return;
             SeamlessFrameProfiler.End("bd_scan");
-            var y = AltitudeLayer.Terrain.AltitudeFor() - 0.05f;
-            for (var i = 0; i < backdropCells.Count; i++)
-            {
-                var cell = backdropCells[i];
-                if (!view.Contains(cell)) continue;
-                // 取最近已画地形的材质，让补画和周围融合（单一材质会铺出整块矩形贴图）
-                var cellMaterial = i < backdropMaterials.Count ? backdropMaterials[i] : material;
-                if (cellMaterial == null) cellMaterial = material;
-                drawCommands.Add(new TerrainDrawCommand
-                {
-                    mesh = MeshPool.plane10,
-                    material = cellMaterial,
-                    matrix = Matrix4x4.TRS(new Vector3(cell.x + 0.5f, y, cell.z + 0.5f), Quaternion.identity, Vector3.one),
-                    renderQueue = cellMaterial.renderQueue,
-                    renderLayer = 0,
-                    sequence = nextSequence++
-                });
-            }
+            // 命令/mesh 只在重算时重建，每帧只做 Add（沿用上一版"每帧零反射、零材质查找"的约束）。
+            for (var i = 0; i < backdropCommands.Count; i++) drawCommands.Add(backdropCommands[i]);
+            SubmitBackdropWaterDepth();
+            if (backdropCommands.Count == 0) return;
 
             if (Time.realtimeSinceStartup - viewBackdropLogTime > 20f)
             {
                 viewBackdropLogTime = Time.realtimeSinceStartup;
                 Log.Warning("[RimExodus] view backdrop: painted " + backdropCells.Count + " uncovered cell(s) in view " + view
                     + " baseMat=" + (material?.name ?? "null") + "/" + (material?.shader?.name ?? "?")
-                    + " sampleMat=" + (backdropCells.Count > 0 ? (NearestDrawnMaterial(backdropCells[0])?.name ?? "null") : "-"));
+                    + " sampleMat=" + (backdropCells.Count > 0 ? (NearestDrawnDef(backdropCells[0])?.defName ?? "null") : "-")
+                    + " waterDepth=" + backdropWaterDepthCommands.Count);
             }
         }
 
@@ -720,31 +708,245 @@ namespace RimExodus
         private static float viewBackdropLogTime;
         private static readonly List<IntVec3> backdropCells = new List<IntVec3>();
         private static readonly List<Material> backdropMaterials = new List<Material>();
+        private static readonly List<TerrainDef> backdropDefs = new List<TerrainDef>();
         private static long backdropKey = long.MinValue;
         private static CellRect backdropView;
 
-        /// <summary>rect 是否完全包含 inner（CellRect.Contains 只有 IntVec3 重载）。</summary>
+        // ------------------------------------------------------------------ 补画网格
+        //
+        // 2026-12-05 定案：补画几何必须是**世界坐标网格**，不能再是 plane10 + 平移矩阵。
+        // 1.7/Waylith 的地形 shader 把物体空间 XZ 直接当 UV（Core/Shaders/Map/MapWorldUV.vert.glsl 与
+        // TerrainWater.vert.glsl 都是 `vUv = inPosition.xz`），plane10 的物空间恒为 ±0.5，于是**每一格都
+        // 采样同一小块贴图**：地形材质渲染成格子大小的纯贴图方块（压在浪层上就是那些"地图边界方块"），
+        // 水面材质的 roughFade/反射 UV 也被钉在物空间原点，上一版因此把它误判成"水面材质不出像素"而退成固体水色。
+        // 原版 SectionLayer_Terrain.Regenerate 就是直接给世界坐标顶点 + 单位矩阵，这里照抄同一口径。
+        private sealed class BackdropMeshBucket
+        {
+            public Material material;
+            public Mesh mesh;
+            public readonly List<Vector3> verts = new List<Vector3>();
+            public readonly List<Color32> colors = new List<Color32>();
+            public readonly List<int> tris = new List<int>();
+        }
+
+        private static readonly Dictionary<Material, BackdropMeshBucket> backdropBuckets =
+            new Dictionary<Material, BackdropMeshBucket>();
+        private static readonly List<BackdropMeshBucket> backdropBucketOrder = new List<BackdropMeshBucket>();
+        private static readonly List<TerrainDrawCommand> backdropCommands = new List<TerrainDrawCommand>();
+        private static readonly Color32 BackdropVertexColor = new Color32(byte.MaxValue, byte.MaxValue, byte.MaxValue, byte.MaxValue);
+
+        // 水缝的「水深几何」：主 pass 的水面 shader 用屏幕空间的 _WaterOutputTex 反算法线，
+        // 没有几何的格子里那张 RT 是空的 → 补出来的水面是"静止水"（比周围平）。
+        // 这里按原版 SectionLayer_Watergen 的做法，把同样的世界坐标 quad 用 terrainDef.waterDepthMaterial
+        // 再往 SubcameraDefOf.WaterDepth 子相机提交一份，缝里的涟漪/高光就和周围的海一致了。
+        private sealed class BackdropDepthCommand
+        {
+            public Mesh mesh;
+            public Material material;
+        }
+
+        private static readonly Dictionary<Material, BackdropMeshBucket> backdropDepthBuckets =
+            new Dictionary<Material, BackdropMeshBucket>();
+        private static readonly List<BackdropMeshBucket> backdropDepthBucketOrder = new List<BackdropMeshBucket>();
+        private static readonly List<BackdropDepthCommand> backdropWaterDepthCommands = new List<BackdropDepthCommand>();
+
+        /// <summary>
+        /// 把本轮的补画格合并成「每材质一张世界坐标网格」。只在空洞集合重算时调用；
+        /// 每帧只把缓存的命令 Add 进 drawCommands（热路径约束见 §11：不逐帧建网格/查材质）。
+        /// </summary>
+        private void EmitBackdropMeshes()
+        {
+            backdropCommands.Clear();
+            backdropWaterDepthCommands.Clear();
+            for (var i = 0; i < backdropBucketOrder.Count; i++)
+            {
+                var existing = backdropBucketOrder[i];
+                existing.verts.Clear();
+                existing.colors.Clear();
+                existing.tris.Clear();
+            }
+            for (var i = 0; i < backdropDepthBucketOrder.Count; i++)
+            {
+                var existing = backdropDepthBucketOrder[i];
+                existing.verts.Clear();
+                existing.colors.Clear();
+                existing.tris.Clear();
+            }
+
+            // 高度与上一版一致：贴地形层下方一点，任何地图真画了地形时都挡在它后面（不会盖住邻图）。
+            var y = AltitudeLayer.Terrain.AltitudeFor() - 0.05f;
+            for (var i = 0; i < backdropCells.Count; i++)
+            {
+                var material = i < backdropMaterials.Count ? backdropMaterials[i] : null;
+                if (material == null) continue;
+                var cell = backdropCells[i];
+                var bucket = BackdropBucketFor(material);
+                AppendBackdropQuad(bucket, cell, y);
+
+                var def = i < backdropDefs.Count ? backdropDefs[i] : null;
+                var depthMaterial = def?.waterDepthMaterial;
+                if (depthMaterial != null)
+                    AppendBackdropQuad(BackdropDepthBucketFor(depthMaterial), cell, y);
+            }
+
+            for (var i = 0; i < backdropBucketOrder.Count; i++)
+            {
+                var bucket = backdropBucketOrder[i];
+                if (bucket.tris.Count == 0) continue;
+                UploadBackdropMesh(bucket);
+                backdropCommands.Add(new TerrainDrawCommand
+                {
+                    mesh = bucket.mesh,
+                    material = bucket.material,
+                    matrix = Matrix4x4.identity,
+                    renderQueue = bucket.material.renderQueue,
+                    renderLayer = 0,
+                    sequence = nextSequence++
+                });
+            }
+
+            for (var i = 0; i < backdropDepthBucketOrder.Count; i++)
+            {
+                var bucket = backdropDepthBucketOrder[i];
+                if (bucket.tris.Count == 0) continue;
+                UploadBackdropMesh(bucket);
+                backdropWaterDepthCommands.Add(new BackdropDepthCommand
+                {
+                    mesh = bucket.mesh,
+                    material = StillWaterDepthMaterial(bucket.material)
+                });
+            }
+        }
+
+        private static void AppendBackdropQuad(BackdropMeshBucket bucket, IntVec3 cell, float y)
+        {
+            var n = bucket.verts.Count;
+            bucket.verts.Add(new Vector3(cell.x, y, cell.z));
+            bucket.verts.Add(new Vector3(cell.x, y, cell.z + 1));
+            bucket.verts.Add(new Vector3(cell.x + 1, y, cell.z + 1));
+            bucket.verts.Add(new Vector3(cell.x + 1, y, cell.z));
+            bucket.colors.Add(BackdropVertexColor);
+            bucket.colors.Add(BackdropVertexColor);
+            bucket.colors.Add(BackdropVertexColor);
+            bucket.colors.Add(BackdropVertexColor);
+            bucket.tris.Add(n);
+            bucket.tris.Add(n + 1);
+            bucket.tris.Add(n + 2);
+            bucket.tris.Add(n);
+            bucket.tris.Add(n + 2);
+            bucket.tris.Add(n + 3);
+        }
+
+        /// <summary>
+        /// 每帧把水缝的水深几何送进 WaterDepth 子相机（`Graphics.DrawMesh` 是逐帧提交，不能只在重算时调）。
+        /// 1.6 走命令缓冲，1.7/Waylith 走即时绘制——与原版 SectionLayer_Watergen / 邻图水深同一口径。
+        /// </summary>
+        private void SubmitBackdropWaterDepth()
+        {
+            if (backdropWaterDepthCommands.Count == 0) return;
+            for (var i = 0; i < backdropWaterDepthCommands.Count; i++)
+            {
+                var command = backdropWaterDepthCommands[i];
+                if (SeamlessFramework.Enabled)
+                {
+                    frameworkWater?.Draw(new RimExodus.Maps.MapDrawCommand(command.mesh, Matrix4x4.identity,
+                        command.material, layer: SubcameraDefOf.WaterDepth.LayerId));
+                }
+                else if (useImmediateRendering)
+                {
+                    Graphics.DrawMesh(command.mesh, Matrix4x4.identity, command.material, SubcameraDefOf.WaterDepth.LayerId);
+                }
+                else if (waterDepthCommandBuffer != null)
+                {
+                    waterDepthCommandBuffer.DrawMesh(command.mesh, Matrix4x4.identity, command.material);
+                }
+            }
+        }
+
+        private static BackdropMeshBucket BackdropBucketFor(Material material)
+        {
+            if (!backdropBuckets.TryGetValue(material, out var bucket))
+            {
+                bucket = new BackdropMeshBucket { material = material };
+                backdropBuckets[material] = bucket;
+                backdropBucketOrder.Add(bucket);
+            }
+
+            return bucket;
+        }
+
+        private static BackdropMeshBucket BackdropDepthBucketFor(Material material)
+        {
+            if (!backdropDepthBuckets.TryGetValue(material, out var bucket))
+            {
+                bucket = new BackdropMeshBucket { material = material };
+                backdropDepthBuckets[material] = bucket;
+                backdropDepthBucketOrder.Add(bucket);
+            }
+
+            return bucket;
+        }
+
+        /// <summary>上传世界坐标顶点。bounds 由 SetTriangles/RecalculateBounds 按顶点算，别只写顶点不传索引。</summary>
+        private static void UploadBackdropMesh(BackdropMeshBucket bucket)
+        {
+            if (bucket.mesh == null)
+            {
+                bucket.mesh = new Mesh { name = "RimExodus_ViewBackdrop_" + bucket.material.name };
+                try { bucket.mesh.MarkDynamic(); } catch { /* 1.7 运行时可选 */ }
+            }
+
+            var mesh = bucket.mesh;
+            mesh.Clear();
+            mesh.SetVertices(bucket.verts);
+            mesh.SetColors(bucket.colors);
+            // SetVertices 在顶点数越过 65535 时会自动切 UInt32 索引格式，必须先于 SetTriangles 调用。
+            mesh.SetTriangles(bucket.tris, 0);
+            mesh.RecalculateBounds();
+        }
+
         /// <summary>补画材质按 8×8 块缓存（跨帧保留）：逐格做半径环搜索实测 90k 次查表/重算。</summary>
         private static Map mapRefForBackdrop;
         private static SeamlessTileRenderer instanceForBackdrop;
 
-        private static readonly Dictionary<long, Material> backdropMaterialByBlock = new Dictionary<long, Material>();
+        private static readonly Dictionary<long, TerrainDef> backdropDefByBlock = new Dictionary<long, TerrainDef>();
         private static int backdropMaterialMapId = int.MinValue;
 
-        private static Material BackdropMaterialFor(IntVec3 cell)
+        private static TerrainDef BackdropDefFor(IntVec3 cell)
         {
             var id = mapRefForBackdrop;
             if (id == null) return null;
             if (backdropMaterialMapId != id.uniqueID)
             {
                 backdropMaterialMapId = id.uniqueID;
-                backdropMaterialByBlock.Clear();
+                backdropDefByBlock.Clear();
             }
             var key = ((long)(cell.x >> 3) << 32) ^ (uint)(cell.z >> 3);
-            if (backdropMaterialByBlock.TryGetValue(key, out var cached)) return cached;
-            var mat = instanceForBackdrop?.NearestDrawnMaterial(cell);
-            backdropMaterialByBlock[key] = mat;
-            return mat;
+            if (backdropDefByBlock.TryGetValue(key, out var cached)) return cached;
+            var def = instanceForBackdrop?.NearestDrawnDef(cell);
+            backdropDefByBlock[key] = def;
+            return def;
+        }
+
+        /// <summary>按 def 缓存地形绘制材质（水面也走这里，水深材质另由 waterDepthMaterial 提供）。</summary>
+        private static Material BackdropMaterialForDef(TerrainDef def)
+        {
+            if (def == null) return null;
+            if (backdropDefMaterialCache.TryGetValue(def, out var cached)) return cached;
+            Material material = null;
+            try
+            {
+                material = mapRefForBackdrop != null
+                    ? mapRefForBackdrop.terrainGrid.GetMaterial(def, false, null)
+                    : def.DrawMatSingle;
+            }
+            catch
+            {
+                material = null;
+            }
+
+            backdropDefMaterialCache[def] = material;
+            return material;
         }
 
         private static bool[] backdropCoverageMask;
@@ -823,34 +1025,12 @@ namespace RimExodus
             }
         }
 
-        private static readonly Dictionary<TerrainDef, Material> backdropMaterialCache = new Dictionary<TerrainDef, Material>();
-
-        /// <summary>所有地图都没覆盖的缝隙用的"固体水色"材质（不依赖水深 RT，不会渲染成黑）。</summary>
-        private static Material waterSolidMaterial;
-
-        private static Material WaterSolidMaterial
-        {
-            get
-            {
-                if (waterSolidMaterial != null) return waterSolidMaterial;
-                try
-                {
-                    waterSolidMaterial = MaterialPool.MatFrom(BaseContent.WhiteTex,
-                        ShaderDatabase.Transparent, new Color(0.15f, 0.26f, 0.29f, 1f));
-                    waterSolidMaterial.name = "RimExodus_WaterGapFill";
-                }
-                catch
-                {
-                    waterSolidMaterial = null;
-                }
-                return waterSolidMaterial;
-            }
-        }
-
+        private static readonly Dictionary<TerrainDef, Material> backdropDefMaterialCache = new Dictionary<TerrainDef, Material>();
 
         /// <summary>
-        /// 水面系材质：TerrainWater 依赖 WaterDepth 子相机写入的深度 RT，单独画一张 quad 会渲染成纯黑。
-        /// 补画/备选材质都必须排除它（2026-12-05 用户报「黑底又出现」，日志里 baseMat=TerrainWater*）。
+        /// 水面系材质判定。仅用于挑「整图兜底材质」（ViewBackdropMaterial）：那张材质要能盖住任何地形，
+        /// 用海水材质当兜底会因为水深 RT 在无几何处没有数据而偏离。补画格自己的材质**不**经过这里
+        /// ——2026-12-05 起水缝直接用最近已画水格的水面材质（世界坐标网格下就是正常海水）。
         /// </summary>
         private static bool IsWaterMaterial(Material m)
         {
@@ -862,44 +1042,24 @@ namespace RimExodus
                 && shader.name.IndexOf("Water", System.StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
-        /// <summary>从目标格向外找最近的「已画地形」格，返回它的材质；找不到/最近一圈只有水时返回 null。</summary>
-        private Material NearestDrawnMaterial(IntVec3 cell)
+        /// <summary>
+        /// 从目标格向外找最近的「已画地形」格，返回**那一格自己的地形 def**（水面也照用）。
+        /// 2026-12-05：上一版遇到水缝返回 null（再退固体水色），依据是"水面材质单独画 quad 是黑的"；
+        /// 真因是补画用了 plane10 的物空间 UV（见 EmitBackdropMeshes 注释），世界坐标网格下水缝就是正常海水，
+        /// 所以这里不再区分水/陆，也不再跳过水。搜索半径与 NearDrawn 一致（8 格），避免贴边格找不到材质后退成纯色。
+        /// 返回 def 而不是材质：水面还要拿它的 `waterDepthMaterial` 往 WaterDepth 子相机补一套深度几何。
+        /// </summary>
+        private TerrainDef NearestDrawnDef(IntVec3 cell)
         {
-            for (var radius = 1; radius <= 4; radius++)
+            for (var radius = 1; radius <= 8; radius++)
             {
-                TerrainDef land = null;
-                var water = false;
                 for (var dx = -radius; dx <= radius; dx++)
                 for (var dz = -radius; dz <= radius; dz++)
                 {
                     if (Mathf.Abs(dx) != radius && Mathf.Abs(dz) != radius) continue;
                     var def = DrawnDefAt(cell.x + dx, cell.z + dz);
-                    if (def == null) continue;
-                    // 水面材质不能单独画 quad（没有水深 RT → 纯黑）。
-                    if (def.IsWater) { water = true; continue; }
-                    land ??= def;
+                    if (def != null) return def;
                 }
-
-                // 这一圈有陆地就用陆地；只有水面 → 这是水缝，补画不接管（交给邻图水面/烘焙）。
-                if (land == null)
-                {
-                    if (water) return null;
-                    continue;
-                }
-
-                if (backdropMaterialCache.TryGetValue(land, out var cached)) return cached;
-                Material material = null;
-                try
-                {
-                    material = map.terrainGrid.GetMaterial(land, false, null);
-                }
-                catch
-                {
-                    material = null;
-                }
-
-                backdropMaterialCache[land] = material;
-                return material;
             }
 
             return null;

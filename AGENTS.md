@@ -192,11 +192,19 @@ Vehicle Map Framework、Perspective Shift、Giddy-Up、Vanilla Expanded 系列�
   （区域平均 RGB < 20，不是"深色地形"那种 50+ 的暗色）。
 - **主修法：视野背景补画**（`SeamlessTileRenderer.CollectViewBackdrop`）。对当前视区每格判断
   "有没有哪张已画地图真的画了地形"（本图 + 直接邻图逐个投影读 `terrainGrid.TerrainAt(...).dontRender`；
-  **休眠图与正在生成的图不算已画**），没覆盖的格提交 `MeshPool.plane10`，
-  高度 `AltitudeLayer.Terrain.AltitudeFor() - 0.05f`，材质取当前图 terrain 层已有子网格的材质，
-  或向外 ≤6 格找最近已画地形的 `terrainGrid.GetMaterial(def,false,null)`（按 def 缓存）。
-- **补画的材质只能来自既有地形层**：`GraphicDatabase.Get` 现造材质、`new Mesh()` + `SetVertices`
-  自建网格在 1.7/Waylith 下都**不出像素**（自建网格 `vertexCount` 恒 0）。`plane10` 本身没问题。
+  **休眠图与正在生成的图不算已画**），没覆盖的格按材质合并成**世界坐标网格**（顶点即地图格坐标、
+  单位矩阵），高度 `AltitudeLayer.Terrain.AltitudeFor() - 0.05f`，材质取向外 ≤8 格最近已画地形自己的
+  `terrainGrid.GetMaterial(def,false,null)`（按 def 缓存）。**水面也照用**：水缝必须是海水，不能退成色块。
+- **补画几何必须是世界坐标**（2026-12-05 定因）：1.7/Waylith 的地形 shader 用**物体空间** XZ 当 UV
+  （`Core/Shaders/Map/MapWorldUV.vert.glsl`、`TerrainWater.vert.glsl` 的 `vUv = inPosition.xz`），
+  `plane10` + 平移矩阵会让每格都采样同一小块贴图 → 格子大小的"纯贴图"方块（还排在浪层之后把浪盖住），
+  水面材质则因 roughFade/反射 UV 钉死而发黑。自建 `Mesh` 本身可用（`Graphics.DrawMesh` 经
+  `Mesh.EngineMesh` 先 `FlushCompat()` 上传）；"自建网格不出像素"的旧结论来自误读 `Mesh.vertexCount`，
+  不要再照它排除自建网格。队列同样重要：地形/水面材质在 `2000+` 不透明段，天然在浪面之下。
+  水缝另外按 `SectionLayer_Watergen` 的做法，把同一批世界坐标 quad 用 `terrainDef.waterDepthMaterial`
+  **逐帧**提交到 `SubcameraDefOf.WaterDepth.LayerId`，否则缝里的水面没有涟漪、比周围平。
+  实测 1920×1080/7 图 66 fps、`backdrop` 0.1 ms。详见 `doc/邻图渲染排查.md` §4.1。
+
 - **补画缓存键必须含地图身份**：切图时视区矩形可能完全不变，只按矩形缓存会复用上一张图的空洞格集合。
 - 辅助修法：`Patch_SectionLayerTerrain_BakeSeamGap` 在 `SectionLayer_Terrain.Regenerate` 前后做临时地形替换，
   把本图方框内的 void 格写成邻图地形（Postfix 还原）——只补方框内的格，方框外靠上面的补画。
