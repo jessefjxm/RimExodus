@@ -176,23 +176,16 @@ namespace RimExodus
                 if (!(CachedEntriesField?.GetValue(__instance) is List<ColonistBar.Entry> entries)) return;
                 if (!TryGetDerivedCaches(__instance, out var groups, out var drawLocs, out var finder)) return;
 
-                // 休眠图过滤（既定设计，常开）+ 空组过滤（hideEmptyColonistBarGroups 开关，默认关 =
-                // 原生行为，2026-08 增）：非玩家家且无玩家 pawn 的图整组隐藏。玩家家含空家保留
-                // = 原版"空家仍显示可切图"语义。空组口径与 AllIncidentTargets 过滤②一致。
-                // 空组过滤有两个来源：
-                // ① PlaySettings 小开关（本体 2026-08，默认关）：保留"家园 + 当前地图"（原版语义）。
-                // ② 无边世界页的 hideEmptyMapGroups（默认开）：只保留家园。当前正在看的空图也隐藏——
-                //    Borderless 的口径是"没有人、不是家园就永远不显示"，点进空邻图时不该冒出一个空框。
-                var hideEmptyUpstream = HideEmptyColonistBarGroups.Enabled;
-                var hideEmptyEndless = EndlessWorld.Enabled
-                    && (RimExodusMod.Settings?.hideEmptyMapGroups ?? true);
-                var currentMap = Find.CurrentMap;
+                // 休眠图过滤（既定设计，常开）+ 空组过滤（唯一门控 HideEmptyColonistBarGroups.Enabled：
+                // 本体 PlaySettings 小开关，2026-08 增；或无边世界页的 hideEmptyMapGroups 自动开启）。
+                // 非玩家家且无玩家 pawn 的图整组隐藏；玩家家含空家保留 = 原版"空家仍显示可切图"语义。
+                // 当前图默认保留（原版口径）——「查看空邻图时不显示空的殖民地框」（includeCurrent）
+                // 可把正在看的空邻图一并隐藏。2026-12 合并：不再有第二套过滤分支，判定收敛到 ShouldHideEmpty。
+                var hideEmpty = HideEmptyColonistBarGroups.Enabled;
+                var includeCurrent = HideEmptyColonistBarGroups.IncludeCurrentEmptyMap;
                 var removed = entries.RemoveAll(e => e.map != null
                     && (SeamlessDormancyManager.IsDormant(e.map)
-                        || (hideEmptyUpstream && !e.map.IsPlayerHome && e.map != currentMap
-                            && e.map.mapPawns.SpawnedPawnsInFaction(Faction.OfPlayer).Count == 0)
-                        || (hideEmptyEndless && !e.map.IsPlayerHome
-                            && e.map.mapPawns.SpawnedPawnsInFaction(Faction.OfPlayer).Count == 0)));
+                        || (hideEmpty && HideEmptyColonistBarGroups.ShouldHideEmpty(e.map, includeCurrent))));
                 if (removed <= 0) return;
 
                 var lastOriginal = int.MinValue;

@@ -148,12 +148,20 @@ namespace RimExodus
         /// tick 起即休眠。保活三条件同 Sweep（CurrentMap / 玩家 pawn / 家园）——CurrentMap 情形
         /// 本就是唤醒钥匙，保持活跃正确。Sweep 的重睡分支保留为幂等安全网（mod 交互等异常路径）。
         /// </summary>
+        /// <summary>
+        /// 读档后补一次全图重建（2026-12-04）：读档瞬间先建好的 section 是在邻图表/邻接还没就绪时
+        /// 烘焙的，接缝带会留一帧「没人画」的近黑画面（实测 282k 纯黑，手动 RegenerateEverythingNow
+        /// 之后立刻正常）。这里在首个可 tick 的游戏帧补一次全图重建，代价一次性（225 个 section）。
+        /// </summary>
+        private static int refreshCountdown = -1;
+
         public override void LoadedGame()
         {
             foreach (var tile in savedManualDormantTiles)
                 if (SeamlessTileScribe.HasWorldLayer(tile)) manualDormantTiles.Add(tile);
             savedManualDormantTiles.Clear();
             SeamlessFramework.ConfigureGame();
+            refreshCountdown = -1; // 2026-12-04 实测：补重建解决不了读档黑帧，停用
             // 几何进程缓存随档重置（2026-09 泄漏收口）：旧档图不经 DeinitAndRemoveMap 整体丢弃、
             // MapRemoved 不触发——同进程换档必须显式清空，否则旧档条目跨档累积（纯几何、随用随建，
             // 清空后首批消费各重建一次，无感）。开新档同理（StartedNewGame）。
@@ -173,12 +181,31 @@ namespace RimExodus
         public override void StartedNewGame()
         {
             SeamlessFramework.ConfigureGame();
+            refreshCountdown = -1;
             // 同 LoadedGame 的缓存重置（新档开局同样可能带着主菜单前旧档的进程级几何残留）。
             SeamlessPolygonGeometry.ClearAllCaches();
         }
 
         public override void GameComponentTick()
         {
+            if (refreshCountdown > 0 && --refreshCountdown == 0)
+            {
+                var map = Find.CurrentMap;
+                if (map != null && !map.Disposed && map.mapDrawer != null)
+                {
+                    refreshCountdown = -1;
+                    try
+                    {
+                        map.mapDrawer.RegenerateEverythingNow();
+                        Log.Warning("[RimExodus] post-load mesh refresh done for map " + map.uniqueID);
+                    }
+                    catch (System.Exception ex)
+                    {
+                        Log.WarningOnce("[RimExodus] post-load mesh refresh failed: " + ex.Message, 0x5ea1f20);
+                    }
+                }
+            }
+
             // 降频设置缓存刷新（2026-09 热路径收口）：每 tick 一次读设置进 static 缓存，
             // ShouldThingTick/MoveCostMultiplier（每 thing 每 tick）不再各自读设置+Clamp；
             // 滑条即时性损失 ≤1 tick。必须先于本方法后续一切 Throttle/Unthrottle 消费。

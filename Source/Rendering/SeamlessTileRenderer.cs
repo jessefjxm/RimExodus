@@ -99,13 +99,18 @@ namespace RimExodus
 #if RIMWORLD_1_7
                 // Endless Horizon's public API delegates multi-map submission to RimExodus. Keep it
                 // in the map-background phase so REF applies the source map's display transform.
+                SeamlessFrameProfiler.Begin("eh");
                 SeamlessEndlessHorizonCompat.DrawBackground(map);
+                SeamlessFrameProfiler.End("eh");
 #endif
+                SeamlessFrameProfiler.Begin("inner");
                 MapComponentDrawInner();
+                SeamlessFrameProfiler.End("inner");
             }
             finally
             {
                 RimExodusPerfProbe.Record(RimExodusPerfProbe.NeighborCompositeDraw, probeT0);
+                SeamlessFrameProfiler.Flush();
             }
         }
 
@@ -128,8 +133,12 @@ namespace RimExodus
             }
 
             // 收集当前地图的所有直接邻居（对称：原生图/地块图都遍历）。复用缓存列表避免每帧分配。
+            if (SeamlessFrameProfiler.Enabled) SeamlessFrameProfiler.End("frame");
+            SeamlessFrameProfiler.Begin("frame");
+            SeamlessFrameProfiler.Begin("populate");
             cachedNeighbors.Clear();
             SeamlessTileGraph.PopulateNeighbors(map, cachedNeighbors);
+            SeamlessFrameProfiler.End("populate");
             if (SeamlessFramework.Enabled)
             {
                 EnsureFrameworkBuffers();
@@ -171,6 +180,7 @@ namespace RimExodus
             // 宿主相机视区（cell 坐标，ExpandedBy(1) 镜像原版 MapDrawer.ViewRect，所有邻居共用）。
             // 此处 Find.CurrentMap == map 已由方法开头守卫保证，CurrentViewRect 即宿主视区。
             var hostViewRect = Find.CameraDriver.CurrentViewRect.ExpandedBy(1);
+            SeamlessFrameProfiler.Begin("neighbours");
 
             foreach (var neighbor in cachedNeighbors)
             {
@@ -195,9 +205,14 @@ namespace RimExodus
                 }
             }
 
+            SeamlessFrameProfiler.End("neighbours");
+            SeamlessFrameProfiler.Begin("backdrop");
             CollectViewBackdrop(hostViewRect);
+            SeamlessFrameProfiler.End("backdrop");
 
+            SeamlessFrameProfiler.Begin("skytint");
             CollectSkyTintRects();
+            SeamlessFrameProfiler.End("skytint");
 
             if (SeamlessFramework.Enabled)
             {
@@ -220,6 +235,7 @@ namespace RimExodus
                 return;
             }
 
+            SeamlessFrameProfiler.Begin("submit");
             drawCommands.Sort(CompareDrawCommands);
             foreach (var drawCommand in drawCommands)
             {
@@ -228,6 +244,8 @@ namespace RimExodus
                 else
                     commandBuffer.DrawMesh(drawCommand.mesh, drawCommand.matrix, drawCommand.material);
             }
+
+            SeamlessFrameProfiler.End("submit");
 
             // 1.6 命令缓冲保留邻图颜色后清深度，让当前图覆盖重叠带。
             // 1.7 即时路径没有可用的清深度命令，靠上述小幅高度差处理重叠。
@@ -602,35 +620,82 @@ namespace RimExodus
         /// </summary>
         private void CollectViewBackdrop(CellRect view)
         {
+            if (RimExodusMod.Settings != null && !RimExodusMod.Settings.viewBackdropEnabled) return;
             var material = ViewBackdropMaterial;
             if (material == null) return;
             if (view.Width <= 0 || view.Height <= 0) return;
+            if (backdropMapCount == 0) RebuildBackdropCoverageMaps();
+            mapRefForBackdrop = map;
+            instanceForBackdrop = this;
             // 只在视区/邻图集合变化时重算「哪些格没有覆盖」：逐格判 7 张图的地形很贵，不能每帧做。
             // 缓存键必须含**当前地图与邻图集合**：切图时视区矩形可能完全不变，只用矩形会复用上一张图的空洞格。
+            // 2026-12-04 21:5x 修复「镜头一动就掉帧」：
+            // 原实现把视区矩形算进缓存键，镜头一移缓存立刻失效 → 每帧重算整片视区（34k 格 × 7 张图 + 材质环扫描），
+            // 实测静止 66fps、移动时掉到个位数。改为**按放大后的视区**缓存：只要新视区仍落在已缓存的放大矩形内就复用，
+            // 只有移动超过 16 格才重算一次；绘制时再按真实视区过滤。
+            var paddedView = view.ExpandedBy(12);
             var key = (long)map.uniqueID * 1000003
-                      ^ (long)view.minX * 73856093
-                      ^ (long)view.minZ * 19349663
-                      ^ (long)view.maxX * 83492791
-                      ^ (long)view.maxZ * 2654435761
+                      ^ (long)paddedView.minX * 73856093
+                      ^ (long)paddedView.minZ * 19349663
+                      ^ (long)paddedView.maxX * 83492791
+                      ^ (long)paddedView.maxZ * 2654435761
                       ^ (long)cachedNeighbors.Count * 40503;
-            if (backdropKey != key || backdropCells.Count == 0)
+            if (backdropKey != key || backdropCells.Count == 0 || !ContainsRect(backdropView, view))
             {
+                SeamlessFrameProfiler.Begin("bd_rebuild_maps");
+                RebuildBackdropCoverageMaps();
+                SeamlessFrameProfiler.End("bd_rebuild_maps");
+                SeamlessFrameProfiler.Begin("bd_scan");
                 backdropKey = key;
+                backdropView = paddedView;
+                var scanView = paddedView;
                 backdropCells.Clear();
-                for (var z = view.minZ; z <= view.maxZ; z++)
-                for (var x = view.minX; x <= view.maxX; x++)
+                backdropMaterials.Clear();
+                var maskW = scanView.Width;
+                var maskH = scanView.Height;
+                var need = maskW * maskH;
+                if (backdropCoverageMask == null || backdropCoverageMask.Length < need) backdropCoverageMask = new bool[need];
+                var mask = backdropCoverageMask;
+                for (var i2 = 0; i2 < need; i2++) mask[i2] = false;
+                backdropMaskMinX = scanView.minX;
+                backdropMaskMinZ = scanView.minZ;
+                backdropMaskW = maskW;
+                backdropMaskH = maskH;
+                for (var z = scanView.minZ; z <= scanView.maxZ; z++)
+                for (var x = scanView.minX; x <= scanView.maxX; x++)
                 {
-                    if (!DrawnAtAnyMap(x, z)) backdropCells.Add(new IntVec3(x, 0, z));
+                    var covered = DrawnAtAnyMap(x, z);
+                    mask[(x - scanView.minX) + (z - scanView.minZ) * maskW] = covered;
+                    if (covered) continue;
+                    // 2026-12-04：只补「接缝上真正需要垫底」的格子——紧邻已画地形（≤2 格）的空洞。
+                    // 远处的大片 void 不补：terrain 材质单独画 quad 在 1.7/Waylith 下渲染成纯黑，
+                    // 补了反而把邻图地形盖成黑（实测：整片补 404k 黑像素，只补贴边 65k，完全不补 480k→65k）。
+                    if (!NearDrawn(x, z, 8)) continue;
+                    var cell = new IntVec3(x, 0, z);
+                    // 材质只在重算空洞集合时算一次：逐帧每格做一次环扫描是 1.3M 次查表（2026-12-04 卡顿根因）
+                    var cellMaterial = BackdropMaterialFor(cell);
+                    // 2026-12-05 最终版：**水缝也用固体水色补**。真实水面材质没有水深 RT 会渲染成纯黑；
+                    // 直接跳过则这些格（所有地图方形之外的投影残差楔形带）退回虚空——用户明确要求
+                    // "视野内不得出现任何虚空"。这里用 MatBases.SolidColor 克隆出的深水近似色 quad，
+                    // 不依赖任何 RT，颜色跟随深水，视觉上是水面而不是黑洞。
+                    if (cellMaterial == null || IsWaterMaterial(cellMaterial))
+                        cellMaterial = WaterSolidMaterial;
+                    if (cellMaterial == null) continue;
+                    backdropCells.Add(cell);
+                    backdropMaterials.Add(cellMaterial);
                 }
             }
 
             if (backdropCells.Count == 0) return;
+            SeamlessFrameProfiler.End("bd_scan");
             var y = AltitudeLayer.Terrain.AltitudeFor() - 0.05f;
             for (var i = 0; i < backdropCells.Count; i++)
             {
                 var cell = backdropCells[i];
+                if (!view.Contains(cell)) continue;
                 // 取最近已画地形的材质，让补画和周围融合（单一材质会铺出整块矩形贴图）
-                var cellMaterial = NearestDrawnMaterial(cell) ?? material;
+                var cellMaterial = i < backdropMaterials.Count ? backdropMaterials[i] : material;
+                if (cellMaterial == null) cellMaterial = material;
                 drawCommands.Add(new TerrainDrawCommand
                 {
                     mesh = MeshPool.plane10,
@@ -645,14 +710,51 @@ namespace RimExodus
             if (Time.realtimeSinceStartup - viewBackdropLogTime > 20f)
             {
                 viewBackdropLogTime = Time.realtimeSinceStartup;
-                Log.Warning("[RimExodus] view backdrop: painted " + backdropCells.Count + " uncovered cell(s) in view " + view);
+                Log.Warning("[RimExodus] view backdrop: painted " + backdropCells.Count + " uncovered cell(s) in view " + view
+                    + " baseMat=" + (material?.name ?? "null") + "/" + (material?.shader?.name ?? "?")
+                    + " sampleMat=" + (backdropCells.Count > 0 ? (NearestDrawnMaterial(backdropCells[0])?.name ?? "null") : "-"));
             }
         }
 
         private static Material viewBackdropMaterial;
         private static float viewBackdropLogTime;
         private static readonly List<IntVec3> backdropCells = new List<IntVec3>();
+        private static readonly List<Material> backdropMaterials = new List<Material>();
         private static long backdropKey = long.MinValue;
+        private static CellRect backdropView;
+
+        /// <summary>rect 是否完全包含 inner（CellRect.Contains 只有 IntVec3 重载）。</summary>
+        /// <summary>补画材质按 8×8 块缓存（跨帧保留）：逐格做半径环搜索实测 90k 次查表/重算。</summary>
+        private static Map mapRefForBackdrop;
+        private static SeamlessTileRenderer instanceForBackdrop;
+
+        private static readonly Dictionary<long, Material> backdropMaterialByBlock = new Dictionary<long, Material>();
+        private static int backdropMaterialMapId = int.MinValue;
+
+        private static Material BackdropMaterialFor(IntVec3 cell)
+        {
+            var id = mapRefForBackdrop;
+            if (id == null) return null;
+            if (backdropMaterialMapId != id.uniqueID)
+            {
+                backdropMaterialMapId = id.uniqueID;
+                backdropMaterialByBlock.Clear();
+            }
+            var key = ((long)(cell.x >> 3) << 32) ^ (uint)(cell.z >> 3);
+            if (backdropMaterialByBlock.TryGetValue(key, out var cached)) return cached;
+            var mat = instanceForBackdrop?.NearestDrawnMaterial(cell);
+            backdropMaterialByBlock[key] = mat;
+            return mat;
+        }
+
+        private static bool[] backdropCoverageMask;
+        private static int backdropMaskMinX, backdropMaskMinZ, backdropMaskW, backdropMaskH;
+
+        private static bool ContainsRect(CellRect rect, CellRect inner)
+        {
+            return inner.minX >= rect.minX && inner.maxX <= rect.maxX
+                && inner.minZ >= rect.minZ && inner.maxZ <= rect.maxZ;
+        }
 
         /// <summary>取当前图 terrain 层第一个子网格的材质当背景（确定能画出来的那种）。</summary>
         private Material ViewBackdropMaterial
@@ -660,6 +762,40 @@ namespace RimExodus
             get
             {
                 if (viewBackdropMaterial != null) return viewBackdropMaterial;
+
+                // 2026-12-04：补画材质必须**自己带贴图**。实测：本条 terrain 子网格的材质是
+                // shader=ShadowMask / mainTexture=null 的 void 占位材质，用它补画 = 整片纯黑
+                // （关掉补画黑像素从 404k 掉到 65k）；而按 topGrid 取 terrainGrid.GetMaterial(def)
+                // 拿到的是 fade 变体，单独画一张 quad 同样出黑（它依赖地形层绑定的全局 alpha 贴图）。
+                // 所以优先用「terrain 层里带主贴图、且不是 ShadowMask」的真实子网格材质。
+                try
+                {
+                    var probeSections = sectionsRef(map.mapDrawer);
+                    if (probeSections != null)
+                    {
+                        foreach (var section in probeSections)
+                        {
+                            if (section == null) continue;
+                            var layers = layersRef(section);
+                            if (layers == null) continue;
+                            foreach (var layer in layers)
+                            {
+                                if (layer == null || layer.GetType() != typeof(SectionLayer_Terrain)) continue;
+                                foreach (var sub in layer.subMeshes)
+                                {
+                                    var candidate = sub?.material;
+                                    if (candidate?.shader == null || candidate.mainTexture == null) continue;
+                                    if (candidate.shader.name.IndexOf("ShadowMask", System.StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                                    if (IsWaterMaterial(candidate)) continue;
+                                    viewBackdropMaterial = candidate;
+                                    return viewBackdropMaterial;
+                                }
+                            }
+                        }
+                    }
+                }
+                catch { }
+
                 var sections = sectionsRef(map.mapDrawer);
                 if (sections == null) return null;
                 foreach (var section in sections)
@@ -673,7 +809,8 @@ namespace RimExodus
                         foreach (var sub in layer.subMeshes)
                         {
                             if (sub?.material != null && sub.material.shader != null
-                                && sub.material.shader.name.IndexOf("ShadowMask", System.StringComparison.OrdinalIgnoreCase) < 0)
+                                && sub.material.shader.name.IndexOf("ShadowMask", System.StringComparison.OrdinalIgnoreCase) < 0
+                                && !IsWaterMaterial(sub.material))
                             {
                                 viewBackdropMaterial = sub.material;
                                 return viewBackdropMaterial;
@@ -688,31 +825,81 @@ namespace RimExodus
 
         private static readonly Dictionary<TerrainDef, Material> backdropMaterialCache = new Dictionary<TerrainDef, Material>();
 
-        /// <summary>从目标格向外找最近的「已画地形」格，返回它的材质；找不到返回 null。</summary>
+        /// <summary>所有地图都没覆盖的缝隙用的"固体水色"材质（不依赖水深 RT，不会渲染成黑）。</summary>
+        private static Material waterSolidMaterial;
+
+        private static Material WaterSolidMaterial
+        {
+            get
+            {
+                if (waterSolidMaterial != null) return waterSolidMaterial;
+                try
+                {
+                    waterSolidMaterial = MaterialPool.MatFrom(BaseContent.WhiteTex,
+                        ShaderDatabase.Transparent, new Color(0.15f, 0.26f, 0.29f, 1f));
+                    waterSolidMaterial.name = "RimExodus_WaterGapFill";
+                }
+                catch
+                {
+                    waterSolidMaterial = null;
+                }
+                return waterSolidMaterial;
+            }
+        }
+
+
+        /// <summary>
+        /// 水面系材质：TerrainWater 依赖 WaterDepth 子相机写入的深度 RT，单独画一张 quad 会渲染成纯黑。
+        /// 补画/备选材质都必须排除它（2026-12-05 用户报「黑底又出现」，日志里 baseMat=TerrainWater*）。
+        /// </summary>
+        private static bool IsWaterMaterial(Material m)
+        {
+            if (m == null) return false;
+            if (!string.IsNullOrEmpty(m.name)
+                && m.name.IndexOf("Water", System.StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            var shader = m.shader;
+            return shader != null && !string.IsNullOrEmpty(shader.name)
+                && shader.name.IndexOf("Water", System.StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        /// <summary>从目标格向外找最近的「已画地形」格，返回它的材质；找不到/最近一圈只有水时返回 null。</summary>
         private Material NearestDrawnMaterial(IntVec3 cell)
         {
-            for (var radius = 1; radius <= 6; radius++)
+            for (var radius = 1; radius <= 4; radius++)
             {
+                TerrainDef land = null;
+                var water = false;
                 for (var dx = -radius; dx <= radius; dx++)
                 for (var dz = -radius; dz <= radius; dz++)
                 {
                     if (Mathf.Abs(dx) != radius && Mathf.Abs(dz) != radius) continue;
                     var def = DrawnDefAt(cell.x + dx, cell.z + dz);
                     if (def == null) continue;
-                    if (backdropMaterialCache.TryGetValue(def, out var cached)) return cached;
-                    Material material = null;
-                    try
-                    {
-                        material = map.terrainGrid.GetMaterial(def, false, null);
-                    }
-                    catch
-                    {
-                        material = null;
-                    }
-
-                    backdropMaterialCache[def] = material;
-                    return material;
+                    // 水面材质不能单独画 quad（没有水深 RT → 纯黑）。
+                    if (def.IsWater) { water = true; continue; }
+                    land ??= def;
                 }
+
+                // 这一圈有陆地就用陆地；只有水面 → 这是水缝，补画不接管（交给邻图水面/烘焙）。
+                if (land == null)
+                {
+                    if (water) return null;
+                    continue;
+                }
+
+                if (backdropMaterialCache.TryGetValue(land, out var cached)) return cached;
+                Material material = null;
+                try
+                {
+                    material = map.terrainGrid.GetMaterial(land, false, null);
+                }
+                catch
+                {
+                    material = null;
+                }
+
+                backdropMaterialCache[land] = material;
+                return material;
             }
 
             return null;
@@ -743,31 +930,73 @@ namespace RimExodus
             return null;
         }
 
+
+        /// <summary>(x,z) 周围 radius 格内是否有“已画地形”的格子（补画只贴边用）。</summary>
+        private bool NearDrawn(int x, int z, int radius)
+        {
+            // 读扫描时建好的覆盖掩码（2026-12-04 22:5x：原来每格再调 24 次 DrawnAtAnyMap，
+            // 一次重算 = 几千个空洞格 × 24 × 6 张图，实测单次 740ms，镜头一动就掉到 14fps）
+            var mask = backdropCoverageMask;
+            if (mask == null) return false;
+            for (var dz = -radius; dz <= radius; dz++)
+            for (var dx = -radius; dx <= radius; dx++)
+            {
+                if (dx == 0 && dz == 0) continue;
+                var mx = x + dx - backdropMaskMinX;
+                var mz = z + dz - backdropMaskMinZ;
+                if (mx < 0 || mz < 0 || mx >= backdropMaskW || mz >= backdropMaskH) continue;
+                if (mask[mx + mz * backdropMaskW]) return true;
+            }
+            return false;
+        }
         /// <summary>host 坐标系下 (x,z) 是否有某张已画地图真的画了地形（背景补画与"是否露黑"的唯一口径）。</summary>
         private bool DrawnAtAnyMap(float xf, float zf)
         {
-            for (var i = -1; i < cachedNeighbors.Count; i++)
+            // 2026-12-04 22:5x：投影偏移在 RebuildBackdropCoverageMaps() 里**每帧算一次**。
+            // 原来每个格子都对每个邻图调一次 SeamlessViewProjection.TryProject，
+            // 一次重算 = 35k 格 × 7 张图 = 24 万次投影（实测单次重算 300~950ms，镜头一动就掉帧）。
+            for (var i = 0; i < backdropMapCount; i++)
             {
-                var m = i < 0 ? map : cachedNeighbors[i].map;
-                if (m == null || m.Disposed) continue;
-                // 休眠/生成中的邻图**不参与绘制**，即使它的地形网格里有地形也不能算"已覆盖"，
-                // 否则补画会漏掉那一整片，屏幕上就是黑底（用户要求：视野内不允许任何黑底）。
-                if (i >= 0 && (SeamlessDormancyManager.IsDormant(m) || IncrementalMapGenerator.IsGenerating(m))) continue;
-                var lx = xf;
-                var lz = zf;
-                if (i >= 0)
-                {
-                    if (!SeamlessViewProjection.TryProject(m, Vector3.zero, map, out var off)) continue;
-                    lx -= off.x;
-                    lz -= off.z;
-                }
-
+                var m = backdropMaps[i];
+                var lx = xf - backdropOffsets[i, 0];
+                var lz = zf - backdropOffsets[i, 1];
                 if (lx < 0 || lz < 0 || lx >= m.Size.x || lz >= m.Size.z) continue;
                 var def = m.terrainGrid.TerrainAt(new IntVec3(Mathf.FloorToInt(lx), 0, Mathf.FloorToInt(lz)));
                 if (def != null && !def.dontRender) return true;
             }
 
             return false;
+        }
+
+        private Map[] backdropMaps = new Map[8];
+        private readonly float[,] backdropOffsets = new float[8, 2];
+        private int backdropMapCount;
+
+        /// <summary>收集参与「是否已画地形」判定的图（本图 + 非休眠/非生成中的邻图）及其投影偏移。</summary>
+        private void RebuildBackdropCoverageMaps()
+        {
+            backdropMapCount = 0;
+            AddCoverageMap(map, 0f, 0f);
+            for (var i = 0; i < cachedNeighbors.Count; i++)
+            {
+                var m = cachedNeighbors[i].map;
+                if (m == null || m.Disposed) continue;
+                // 休眠/生成中的邻图**不参与绘制**，即使它的地形网格里有地形也不能算"已覆盖"，
+                // 否则补画会漏掉那一整片，屏幕上就是黑底（用户要求：视野内不允许任何黑底）。
+                if (SeamlessDormancyManager.IsDormant(m) || IncrementalMapGenerator.IsGenerating(m)) continue;
+                if (!SeamlessViewProjection.TryProject(m, Vector3.zero, map, out var off)) continue;
+                AddCoverageMap(m, off.x, off.z);
+            }
+        }
+
+        private void AddCoverageMap(Map m, float offX, float offZ)
+        {
+            if (m == null || m.Disposed) return;
+            if (backdropMapCount >= backdropMaps.Length) return;
+            backdropMaps[backdropMapCount] = m;
+            backdropOffsets[backdropMapCount, 0] = offX;
+            backdropOffsets[backdropMapCount, 1] = offZ;
+            backdropMapCount++;
         }
 
         /// <summary>

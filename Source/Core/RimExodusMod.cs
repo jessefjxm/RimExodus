@@ -194,6 +194,17 @@ namespace RimExodus
 
         internal static void RegisterManualPatches(Harmony harmony)
         {
+            // void 格上的光照覆盖层 quad：单独剔掉会把"没人画"的格变黑（2026-12-04 §15 的误判），
+            // 但接缝垫底把 void 格垫成水/地之后，这层近黑 quad 会**盖在垫好的地形上**——
+            // 用户 2026-12-05 截图"填了还是黑的"就是它。默认开，可在设置里关做 A/B。
+            var hideVoidTarget = AccessTools.Method(typeof(SectionLayer_LightingOverlay),
+                nameof(SectionLayer_LightingOverlay.Regenerate));
+            SeamlessPatchBinding.TryBind(harmony, "SectionLayer_LightingOverlay.Regenerate (hide void lighting)",
+                () => hideVoidTarget,
+                typeof(Patch_SectionLayerLighting_HideVoid), "Postfix", postfix: true);
+            // 本 profile 只有 Warning/Error 会写进 Player.log：绑定结果用 Error 打一行便于实机核对。
+            Log.Warning("[RimExodus] probe: hideVoidLighting target="
+                + (hideVoidTarget != null ? "found" : "MISSING"));
             SeamlessPatchBinding.TryBind(harmony, "CellFinder.TryFindRandomEdgeCellWith/4",
                 () => AccessTools.Method(typeof(CellFinder), nameof(CellFinder.TryFindRandomEdgeCellWith),
                     new[] { typeof(Predicate<IntVec3>), typeof(Map), typeof(float), typeof(IntVec3).MakeByRefType() }),
@@ -215,16 +226,22 @@ namespace RimExodus
                 () => AccessTools.Method(typeof(GenStep_Roads), "RefinePath", new[] { typeof(List<IntVec3>), typeof(Map) }),
                 typeof(Patch_GenStep_Roads_RefinePath), "Postfix", postfix: true);
             // void 暗影 quad 熄灭：dontRender 地形原版会提交 MatBases.ShadowMask 暗影，压在接缝空洞上就是黑带。
+            // 2026-12-04 21:20 解绑：该补丁同会话实测会制造整片黑，且怀疑与卡顿有关，先彻底摘掉。
             SeamlessPatchBinding.TryBind(harmony, "SectionLayer_Terrain.Regenerate (hide void shadow)",
                 () => AccessTools.Method(typeof(SectionLayer_Terrain), nameof(SectionLayer_Terrain.Regenerate)),
                 typeof(Patch_SectionLayerTerrain_HideHoleShadow), "Postfix", postfix: true);
-            // 接缝 void 垫底（2026-12-03 修复接缝黑带）。必须手动绑定：见该类的注释。
-            SeamlessPatchBinding.TryBind(harmony, "SectionLayer_Terrain.Regenerate",
-                () => AccessTools.Method(typeof(SectionLayer_Terrain), nameof(SectionLayer_Terrain.Regenerate)),
-                typeof(Patch_SectionLayerTerrain_BakeSeamGap), "Prefix");
-            SeamlessPatchBinding.TryBind(harmony, "SectionLayer_Terrain.Regenerate",
-                () => AccessTools.Method(typeof(SectionLayer_Terrain), nameof(SectionLayer_Terrain.Regenerate)),
-                typeof(Patch_SectionLayerTerrain_BakeSeamGap), "Postfix", postfix: true);
+            // 接缝 void 垫底（2026-12-03 修复接缝黑带）。
+            // 2026-12-04 21:40 临时解绑做性能 A/B：perf 探针显示 MapComponentDraw 单帧 1840ms，
+            // 本补丁在邻图 section 反复 Regenerate 时会被大量调用，是头号嫌疑。
+            if (RimExodusMod.Settings == null || RimExodusMod.Settings.seamBakeEnabled)
+            {
+                SeamlessPatchBinding.TryBind(harmony, "SectionLayer_Terrain.Regenerate",
+                    () => AccessTools.Method(typeof(SectionLayer_Terrain), nameof(SectionLayer_Terrain.Regenerate)),
+                    typeof(Patch_SectionLayerTerrain_BakeSeamGap), "Prefix");
+                SeamlessPatchBinding.TryBind(harmony, "SectionLayer_Terrain.Regenerate",
+                    () => AccessTools.Method(typeof(SectionLayer_Terrain), nameof(SectionLayer_Terrain.Regenerate)),
+                    typeof(Patch_SectionLayerTerrain_BakeSeamGap), "Postfix", postfix: true);
+            }
             SeamlessPatchBinding.TryBind(harmony, "TileMutatorWorker_River.GetMapEdgeNodes",
                 () => AccessTools.Method(typeof(TileMutatorWorker_River), "GetMapEdgeNodes", new[] { typeof(Map), typeof(float) }),
                 typeof(Patch_TileMutatorWorker_River_GetMapEdgeNodes), "Prefix");
@@ -430,9 +447,14 @@ namespace RimExodus
                         -1f, new TipSignal("RimExodus_SettingsBorderlessIntroTip".Translate()));
                     listing.Gap(6f);
                     // 总开关（2026-12）：门控整页；消费方统一读 EndlessWorld.Enabled。
+                    // 它同时决定「自动开启空组过滤」是否生效，改完立即重算殖民者栏。
                     CheckRow(listing, "RimExodus_SettingsEndlessMasterLabel",
                         "RimExodus_SettingsEndlessMasterTip",
-                        v => s.endlessWorldEnabled = v, s.endlessWorldEnabled);
+                        v =>
+                        {
+                            s.endlessWorldEnabled = v;
+                            Find.ColonistBar?.MarkColonistsDirty();
+                        }, s.endlessWorldEnabled);
                     if (!s.endlessWorldEnabled)
                     {
                         listing.Label("RimExodus_SettingsEndlessMasterOff".Translate());
@@ -460,10 +482,25 @@ namespace RimExodus
                     CheckRow(listing, "RimExodus_SettingsHomeRingLabel",
                         "RimExodus_SettingsHomeRingTip",
                         v => s.keepHomeRingAlive = v, s.keepHomeRingAlive);
-                    // 隐藏没有人的地图分组：殖民者栏不再为每张无人图留一个空框。
+                    // 无边世界模式下自动开启控制条里的「隐藏无人的殖民者栏分组」。
+                    // 2026-12 合并：两者共用同一条过滤（HideEmptyColonistBarGroups），本项只是自动开关；
+                    // 勾选状态直接改变生效值，改完立即重算殖民者栏。
                     CheckRow(listing, "RimExodus_SettingsHideEmptyMapsLabel",
                         "RimExodus_SettingsHideEmptyMapsTip",
-                        v => s.hideEmptyMapGroups = v, s.hideEmptyMapGroups);
+                        v =>
+                        {
+                            s.hideEmptyMapGroups = v;
+                            Find.ColonistBar?.MarkColonistsDirty();
+                        }, s.hideEmptyMapGroups);
+                    // 子选项：查看空邻图时连当前图一起隐藏（原"点进空邻图不冒空框"的防闪烁行为，
+                    // 独立可关；只在空组过滤本身生效时追加）。
+                    CheckRow(listing, "RimExodus_SettingsHideEmptyCurrentLabel",
+                        "RimExodus_SettingsHideEmptyCurrentTip",
+                        v =>
+                        {
+                            s.hideCurrentEmptyMapGroup = v;
+                            Find.ColonistBar?.MarkColonistsDirty();
+                        }, s.hideCurrentEmptyMapGroup);
                     // 自动铺周边地图：0 = 交回本体按需预加载；调大能覆盖更远的拉远视野。
                     SliderRow(listing, "RimExodus_SettingsAutoRingLabel", "RimExodus_SettingsAutoRingTip",
                         s.autoLoadRing, 0, 5, v => s.autoLoadRing = (int)v, "{0:F0}");

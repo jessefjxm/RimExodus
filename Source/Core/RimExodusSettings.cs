@@ -277,6 +277,16 @@ namespace RimExodus
         /// </summary>
         public bool seamExitBandEnabled = true;
 
+        /// <summary>视野空洞补画。2026-12-04 实机：1.7/Waylith 下自成交付的 quad 一律渲染成纯黑，
+        /// 开着反而把邻图地形盖黑（补画开 480k 黑像素 / 关 65k），先保留开关、默认维持旧行为。</summary>
+        public bool viewBackdropEnabled = true;
+
+        /// <summary>剔掉空洞地形上的光照覆盖层 quad。2026-12-04 同会话实测：开着反而制造整片黑（448k vs 356），默认关。</summary>
+        public bool hideVoidLighting = false;
+
+        /// <summary>接缝 void 垫底（2026-12-03 黑带修复）。可用于性能 A/B。</summary>
+        public bool seamBakeEnabled = true;
+
         /// <summary>
         /// 隐藏无人的殖民者栏分组（2026-08，默认 false = 原生行为）。true 时殖民者栏不显示
         /// "无玩家 pawn 的非玩家家地图"的空分组框（原版每图一组、空组也画框可点击切图）。
@@ -340,12 +350,23 @@ namespace RimExodus
         public bool keepHomeRingAlive = true;
 
         /// <summary>
-        /// 隐藏没有人的地图分组（2026-12，默认 true，受总开关门控）：殖民者栏里"非玩家家园且
-        /// 没有玩家阵营 pawn"的图整组隐藏；家园与当前正在看的图始终保留。地图本身仍在、仍可从
-        /// 世界图进入，只是不再占栏位。关闭后回到"每张图一个分组框"的原版观感；
-        /// 本项与设置页外的 PlaySettings 小开关（hideEmptyColonistBarGroups）互不覆盖。
+        /// 无边世界模式下自动开启"隐藏无人的殖民者栏分组"（2026-12；默认 true，受总开关门控）。
+        /// 2026-12 合并后本项**没有自己的过滤判定**：过滤唯一实现在
+        /// <see cref="HideEmptyColonistBarGroups"/>，显式开关或本项都会打开同一条过滤
+        /// （家园与当前正在看的图保留，见 ShouldHideEmpty）。关闭后无边世界不再自动开启，
+        /// 改由 PlaySettings 小开关（hideEmptyColonistBarGroups）单独决定。
+        /// 字段名与 Scribe 键保留 = 旧档设置不丢。
         /// </summary>
         public bool hideEmptyMapGroups = true;
+
+        /// <summary>
+        /// 查看空邻图时不显示空的殖民地框（2026-12，默认 true，受总开关门控）。
+        /// 空组过滤的子选项：过滤本身生效时，把"正在看的图"也纳入——当前图若是
+        /// **非玩家家园且没有玩家 pawn** 的空邻图，不给它留空分组框（避免点进空邻图先冒一个
+        /// 空框、焦点跟随切走后又消失的闪烁）。家园始终保留；过滤本身关闭时本项不单独生效。
+        /// 关闭后当前正在看的图始终保留分组框（原版口径）。
+        /// </summary>
+        public bool hideCurrentEmptyMapGroup = true;
 
         /// <summary>
         /// 周边自动铺图环数（2026-12，默认 1，范围 0–5）：围绕每张有效地图（家园 / 有玩家阵营
@@ -390,6 +411,7 @@ namespace RimExodus
             if (autoLoadRing < 0) autoLoadRing = 0;
             if (autoLoadRing > 5) autoLoadRing = 5;
             Scribe_Values.Look(ref hideEmptyMapGroups, "hideEmptyMapGroups", true);
+            Scribe_Values.Look(ref hideCurrentEmptyMapGroup, "hideCurrentEmptyMapGroup", true);
             Scribe_Values.Look(ref holdPawnAtSeam, "holdPawnAtSeam", true);
             Scribe_Values.Look(ref blockCrossMapMeleeFallback, "blockCrossMapMeleeFallback", true);
             Scribe_Values.Look(ref skipSpecialTreesOnSeamlessMaps, "skipSpecialTreesOnSeamlessMaps", true);
@@ -446,6 +468,9 @@ namespace RimExodus
             Scribe_Values.Look(ref weaponRangeCurveLong, "weaponRangeCurveLong", 85f);
             Scribe_Values.Look(ref weaponRangeCurveFar, "weaponRangeCurveFar", 140f);
             Scribe_Values.Look(ref seamExitBandEnabled, "seamExitBandEnabled", true);
+            Scribe_Values.Look(ref viewBackdropEnabled, "viewBackdropEnabled", true);
+            Scribe_Values.Look(ref hideVoidLighting, "hideVoidLighting", false);
+            Scribe_Values.Look(ref seamBakeEnabled, "seamBakeEnabled", true);
             Scribe_Values.Look(ref hideEmptyColonistBarGroups, "hideEmptyColonistBarGroups", false);
             Scribe_Values.Look(ref incrementalGenerationEnabled, "incrementalGenerationEnabled", true);
             Scribe_Values.Look(ref generationBatchSize, "generationBatchSize", 64);

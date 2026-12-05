@@ -195,6 +195,13 @@ namespace RimExodus
             var verts = SeamlessPolygonGeometry.BuildPolygonVertices(worldTile, map.Size.x);
             if (verts.Count < 3) return;
 
+            // 2026-12-04：接缝中心线是**开发期对齐基准**，不是游戏内容。它在真实游玩里会被当成
+            // 「地图边界上多出来的一条亮线」（用户 2026-12-04 报的「白色边界」，实测颜色
+            // SimpleColor.Green (44,172,65)、几何就是地块多边形每条边，且与 Waves / 邻图视觉兼容包
+            // 无关——关掉那一包照样在）。所以改挂 dev 侧几何开关：`drawSectionEdges` 默认 false，
+            // **不能**用 `Prefs.DevMode`（本机与用户的 Prefs 都是 devMode=True，等于没关）。
+            if (!DebugViewSettings.drawSectionEdges) return;
+
             float y = AltitudeLayer.MetaOverlays.AltitudeFor();
             for (int i = 0; i < verts.Count; i++)
             {

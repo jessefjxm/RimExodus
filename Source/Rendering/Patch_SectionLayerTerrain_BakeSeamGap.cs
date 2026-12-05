@@ -63,13 +63,19 @@ namespace RimExodus
         private static TerrainDef LandFallback
             => landFallback ??= DefDatabase<TerrainDef>.GetNamedSilentFail("Gravel");
 
+        /// <summary>整图"最近真实地形"缓存（2026-12-05）：每个 void 格取本图最近的非 void 地形。</summary>
+        private static Map nearestMap;
+        private static TerrainDef[] nearestGrid;
+        private static int nearestBuiltTick = -99999;
+        private static readonly Queue<IntVec3> bfsQueue = new Queue<IntVec3>();
+
         internal static void Prefix(SectionLayer_Terrain __instance, out List<KeyValuePair<int, TerrainDef>> __state)
         {
             __state = null;
             if (!announced)
             {
                 announced = true;
-                Log.Warning("[RimExodus] seam-gap build 2026-12-04b active (bake 补丁已挂载).");
+                Log.Warning("[RimExodus] seam-gap build 2026-12-04g active (bake 补丁已挂载).");
             }
 
             try
@@ -84,7 +90,9 @@ namespace RimExodus
                 var indices = map.cellIndices;
                 neighbors.Clear();
                 SeamlessTileGraph.PopulateNeighbors(map, neighbors);
-                if (neighbors.Count == 0) return; // 口袋图 / 未接入层
+                // 2026-12-05：即使邻图表暂时为空也继续。读档时"全部图层重建"可能早于邻接登记，
+                // 旧代码在这里 return，接缝带就一直没人填（之后不一定会再重建）——用本图最近地形表兜底。
+                // 口袋图/未接入层的地图没有邻图，也只会填到本图方形内的 void 环，相机夹在方框内看不见。
 
                 List<KeyValuePair<int, TerrainDef>> changed = null;
                 foreach (var cell in section.CellRect)
@@ -92,15 +100,12 @@ namespace RimExodus
                     var index = indices.CellToIndex(cell);
                     if (index < 0 || index >= topGrid.Length) continue;
                     if (topGrid[index] != voidDef) continue;
-                    if (!TryGetBackdropTerrain(cell, out var backdrop)) continue;
+                    if (!TryGetBackdropTerrain(cell, __instance, map, out var backdrop)) continue;
                     changed ??= new List<KeyValuePair<int, TerrainDef>>();
                     changed.Add(new KeyValuePair<int, TerrainDef>(index, topGrid[index]));
                     topGrid[index] = backdrop;
                 }
 
-                if (changed != null)
-                {
-                }
 
                 if (!announced)
                 {
@@ -112,6 +117,8 @@ namespace RimExodus
             }
             catch (System.Exception ex)
             {
+                nearestMap = null;
+                nearestGrid = null;
                 Log.WarningOnce("[RimExodus] BakeSeamGap prefix failed: " + ex, 0x5ea1f12);
             }
         }
@@ -135,14 +142,69 @@ namespace RimExodus
             }
         }
 
+
         /// <summary>
-        /// 判断这个 void 格需不需要垫底，并给出垫什么：
-        /// 已被邻图**非水面实体地形**盖住 → 不需要；只有水面盖住 → 垫那块水面；完全没有 → 垫陆地兜底。
+        /// 整图最近真实地形（多源 BFS，2026-12-05）。地图方形内每个 void 格都取本图最近的非 void 地形，
+        /// 因此**每张图的整个方形都会被填满**；相邻地图的方形拼接起来覆盖整个视野，视野内不再出现虚空。
+        /// 缓存 600 tick（地形变化很少；边界附近地形变化最多 24 秒后生效）。
         /// </summary>
-        private static bool TryGetBackdropTerrain(IntVec3 cell, out TerrainDef backdrop)
+        private static void EnsureNearestGrid(Map map)
+        {
+            if (map?.terrainGrid == null) return;
+            var tick = Find.TickManager != null ? Find.TickManager.TicksGame : 0;
+            if (nearestMap == map && nearestGrid != null && tick - nearestBuiltTick < 600) return;
+            nearestMap = map;
+            nearestBuiltTick = tick;
+            var n = map.cellIndices.NumGridCells;
+            if (nearestGrid == null || nearestGrid.Length != n) nearestGrid = new TerrainDef[n];
+            else System.Array.Clear(nearestGrid, 0, n);
+            var topGrid = map.terrainGrid.topGrid;
+            bfsQueue.Clear();
+            for (var i = 0; i < n && i < topGrid.Length; i++)
+            {
+                var def = topGrid[i];
+                if (def == null || def.dontRender) continue;
+                nearestGrid[i] = def;
+                bfsQueue.Enqueue(map.cellIndices.IndexToCell(i));
+            }
+            while (bfsQueue.Count > 0)
+            {
+                var c = bfsQueue.Dequeue();
+                var idx = map.cellIndices.CellToIndex(c);
+                if (idx < 0 || idx >= n) continue;
+                var def = nearestGrid[idx];
+                if (def == null) continue;
+                for (var dz = -1; dz <= 1; dz++)
+                for (var dx = -1; dx <= 1; dx++)
+                {
+                    if (dx == 0 && dz == 0) continue;
+                    var x = c.x + dx;
+                    var z = c.z + dz;
+                    if (x < 0 || z < 0 || x >= map.Size.x || z >= map.Size.z) continue;
+                    var k = map.cellIndices.CellToIndex(new IntVec3(x, 0, z));
+                    if (k < 0 || k >= n || nearestGrid[k] != null) continue;
+                    nearestGrid[k] = def;
+                    bfsQueue.Enqueue(new IntVec3(x, 0, z));
+                }
+            }
+        }
+
+        private static TerrainDef NearestTerrainInMap(Map map, IntVec3 cell)
+        {
+            EnsureNearestGrid(map);
+            if (nearestGrid == null || nearestMap != map) return null;
+            var idx = map.cellIndices.CellToIndex(cell);
+            return idx >= 0 && idx < nearestGrid.Length ? nearestGrid[idx] : null;
+        }
+
+        /// <summary>
+        /// 这个 void 格垫什么：邻图实体地形 → 邻图水面 → 本图最近真实地形（水就水、陆就陆）→ 不垫。
+        /// </summary>
+        private static bool TryGetBackdropTerrain(IntVec3 cell, SectionLayer_Terrain layer, Map hostMap, out TerrainDef backdrop)
         {
             backdrop = null;
             TerrainDef waterCover = null;
+            TerrainDef solidCover = null;
             for (var i = 0; i < neighbors.Count; i++)
             {
                 var neighbor = neighbors[i];
@@ -152,13 +214,15 @@ namespace RimExodus
                 if (!local.InBounds(neighborMap)) continue;
                 var def = neighborMap.terrainGrid.TerrainAt(local);
                 if (def == null || def.dontRender || def == voidDef) continue;
-                // 2026-12-04 实验：不再因为"邻图有实体覆盖"就跳过——整圈 void 都垫底，
-                // 这样接缝顶点那 1–2 格（谁都不覆盖）一定被填上；有邻图实体覆盖的格本来就看不见差异。
-                waterCover ??= def;
+                if (def.IsWater) { waterCover ??= def; continue; }
+                solidCover ??= def;
             }
-
-            backdrop = waterCover ?? LandFallback;
+            // 2026-12-05：只填「邻图在这一格确实盖住」的格。不再用"本图最近地形"兜底——
+            // 每张图会用自己的地表去填自己方形里的 void，接缝带落在邻图方形里时就被邻图填成陆地
+            //（用户实测的"海缝变陆地/暗带"）。没人覆盖的格交给聚焦图自己的补丁/补画。
+            backdrop = solidCover ?? waterCover;
             return backdrop != null;
         }
+
     }
 }

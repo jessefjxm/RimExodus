@@ -87,23 +87,74 @@ namespace RimExodus
             if (RimExodusMod.Settings == null) return;
             if (_icon == null) return;
 
-            var before = RimExodusMod.Settings.hideEmptyColonistBarGroups;
+            // 无边世界模式会自动打开这项过滤（见 HideEmptyColonistBarGroups.AutoInEndlessWorld）。
+            // 图标按"实际是否生效"绘制，点掉时关掉自动来源；否则会画成一个被 OR 覆盖、
+            // 点了没反应的死开关。
+            var auto = HideEmptyColonistBarGroups.AutoInEndlessWorld;
+            var now = HideEmptyColonistBarGroups.Enabled;
+            var next = now;
             row.ToggleableIcon(
-                ref RimExodusMod.Settings.hideEmptyColonistBarGroups,
+                ref next,
                 _icon,
                 "RimExodus_ColonistBarToggleTooltip".Translate(),
                 SoundDefOf.Mouseover_ButtonToggle);
-            if (RimExodusMod.Settings.hideEmptyColonistBarGroups != before)
-                Find.ColonistBar?.MarkColonistsDirty();
+            if (next == now) return;
+
+            if (auto)
+            {
+                // 自动来源占着：点掉 = 关掉自动来源；显式开关同步成同一状态，
+                // 免得两个来源互相顶回来、下一次点击又"没反应"。
+                RimExodusMod.Settings.hideEmptyMapGroups = false;
+                RimExodusMod.Settings.hideEmptyColonistBarGroups = next;
+            }
+            else
+            {
+                RimExodusMod.Settings.hideEmptyColonistBarGroups = next;
+            }
+            Find.ColonistBar?.MarkColonistsDirty();
         }
     }
 
     /// <summary>
-    /// 隐藏无人的殖民者栏分组的门控读取口（hideEmptyColonistBarGroups，默认 false = 原生行为）。
-    /// 设置对象缺失（极早期调用）时按默认关闭处理。
+    /// 隐藏无人的殖民者栏分组的唯一门控与空组判定。
+    ///
+    /// 来源（2026-12 合并，不再有第二套过滤分支）：
+    /// - 显式开关 <see cref="RimExodusSettings.hideEmptyColonistBarGroups"/>（本体 2026-08，
+    ///   PlaySettings 全局控制条 toggle，默认关）；
+    /// - 自动开启 <see cref="RimExodusSettings.hideEmptyMapGroups"/>（无边世界页，默认开、
+    ///   受总开关门控）：它的作用只是把本过滤在无边世界模式下替玩家打开。
+    /// 设置对象缺失（极早期调用）时按各自的默认值处理。
     /// </summary>
     internal static class HideEmptyColonistBarGroups
     {
-        internal static bool Enabled => RimExodusMod.Settings?.hideEmptyColonistBarGroups ?? false;
+        /// <summary>PlaySettings 控制条上的显式开关（默认 false = 原生行为）。</summary>
+        internal static bool Explicit => RimExodusMod.Settings?.hideEmptyColonistBarGroups ?? false;
+
+        /// <summary>无边世界页的"自动开启"（hideEmptyMapGroups，默认 true、受总开关门控）。</summary>
+        internal static bool AutoInEndlessWorld =>
+            EndlessWorld.Enabled && (RimExodusMod.Settings?.hideEmptyMapGroups ?? true);
+
+        /// <summary>实际生效值：显式开关或无边世界自动开启。所有过滤点只读这一个口。</summary>
+        internal static bool Enabled => Explicit || AutoInEndlessWorld;
+
+        /// <summary>
+        /// 查看空邻图时连当前图一起隐藏（hideCurrentEmptyMapGroup，默认 true、受总开关门控）。
+        /// 只在空组过滤本身生效时追加，不会单独把当前图藏起来。
+        /// </summary>
+        internal static bool IncludeCurrentEmptyMap =>
+            EndlessWorld.Enabled && (RimExodusMod.Settings?.hideCurrentEmptyMapGroup ?? true);
+
+        /// <summary>
+        /// 单条空组口径：非玩家家园 + 当前没有玩家阵营 spawned pawn（+ 默认排除正在看的图）。
+        /// 家园（含暂时无人的家）保留 = 原版"空家仍显示、当前图可点"语义；
+        /// <paramref name="includeCurrentMap"/> = true 时把当前图也纳入（空邻图不冒空框）。
+        /// 本体殖民者栏与 Colony Groups 兼容共用这一份判定。
+        /// </summary>
+        internal static bool ShouldHideEmpty(Map map, bool includeCurrentMap)
+        {
+            return map != null && !map.IsPlayerHome
+                && (includeCurrentMap || map != Find.CurrentMap)
+                && map.mapPawns.SpawnedPawnsInFaction(Faction.OfPlayer).Count == 0;
+        }
     }
 }

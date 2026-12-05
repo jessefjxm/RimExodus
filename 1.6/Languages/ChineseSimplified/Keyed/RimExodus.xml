@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <LanguageData>
   <!-- 无缝地块边界禁区：多边形边内侧 N 格禁建，防接缝卡位 exploit。 -->
   <RimExodus_BorderNoBuild>不能在无缝地块边界禁区内建造。</RimExodus_BorderNoBuild>
@@ -42,7 +42,9 @@
 
 世界地图上手动删除地图不受影响。</RimExodus_SettingsHomeRingTip>
   <RimExodus_SettingsHideEmptyMapsLabel>隐藏没有人的地图分组</RimExodus_SettingsHideEmptyMapsLabel>
-  <RimExodus_SettingsHideEmptyMapsTip>打开后，顶部殖民者栏里那些没有自己人的地图分组会自动收起（只保留家园，正在看的空图也一样收起），地图还在、还能从世界图进去，只是不再占栏位。\n\n关掉后回到"每张地图一个分组框"的原版样子。默认：开。</RimExodus_SettingsHideEmptyMapsTip>
+  <RimExodus_SettingsHideEmptyMapsTip>无边世界模式下自动打开全局控制条里的「隐藏无人的殖民者栏分组」——两者是同一个过滤，本项只决定无边世界要不要替玩家自动开启，不再有第二套判定。\n\n勾选后：殖民者栏不再为"没有自己人"的非家园地图留分组框；玩家家园（含暂时无人的家）始终保留，正在看的那张图是否也隐藏由下一项决定。地图本身仍在，可从世界图进入。关掉后，无边世界不再自动开启，改由控制条里的开关单独决定。默认：开。</RimExodus_SettingsHideEmptyMapsTip>
+  <RimExodus_SettingsHideEmptyCurrentLabel>查看空邻图时不显示空的殖民地框</RimExodus_SettingsHideEmptyCurrentLabel>
+  <RimExodus_SettingsHideEmptyCurrentTip>打开后，当你正在看的那张地图是"没有自己人的空邻图"时，顶部殖民者栏也不给它留空分组框（避免点进空邻图先冒出一个空框、焦点切走后又消失的闪烁）。家园始终保留。\n\n只在空组过滤本身生效时起作用（上一项「隐藏没有人的地图分组」或全局控制条里的同名开关）。关掉后，正在看的那张图始终保留一个分组框。默认：开。</RimExodus_SettingsHideEmptyCurrentTip>
   <RimExodus_SettingsAutoRingLabel>自动铺好周围地图：{0} 圈</RimExodus_SettingsAutoRingLabel>
   <RimExodus_SettingsAutoRingTip>打开后，你所在的地图周围会自动提前准备好这么多圈邻图（0 = 不准备）。
 
@@ -181,7 +183,7 @@
   <!-- PlaySettings 全局控制条开关（2026-08，沉浸模式）。 -->
   <RimExodus_SeamBandToggleTooltip>显示接缝带，并允许经接缝带离开地图组建远行队。\n\n关闭 = 沉浸模式（截图 / 旅行视频）：隐藏浅绿撤离带与接缝划线，且 pawn 不再会经接缝带离开成队——跨缝步行去相邻地图不受影响。\n\n并非为正常游玩设计：关闭期间你也将无法主动经接缝带离图组队，且接缝区域仍保留平时的禁建限制。</RimExodus_SeamBandToggleTooltip>
 
-  <RimExodus_ColonistBarToggleTooltip>隐藏无人的殖民者栏分组。\n\n开启后，殖民者栏不再显示"没有玩家 pawn 的地图"的空分组框（原版为每张地图画一个可点击的空框，无缝世界常驻多图时会挤占栏位）。玩家家园地图始终保留显示，即使暂时无人。\n\n默认：关闭（原生行为）。</RimExodus_ColonistBarToggleTooltip>
+  <RimExodus_ColonistBarToggleTooltip>隐藏无人的殖民者栏分组。\n\n开启后，殖民者栏不再显示"没有玩家 pawn 的地图"的空分组框（原版为每张地图画一个可点击的空框，无缝世界常驻多图时会挤占栏位）。玩家家园地图（含暂时无人的家）始终保留显示；无边世界模式下正在看的空邻图默认也隐藏（可在该页关掉）。\n\n无边世界模式下会自动开启（见设置 →「无边世界」页的同名选项）。默认：关闭（原生行为）。</RimExodus_ColonistBarToggleTooltip>
 
   <!-- 世界地图地块 gizmo（2026-08）：手动休眠 / 删除。 -->
   <RimExodus_SleepTileMap>休眠此地图</RimExodus_SleepTileMap>

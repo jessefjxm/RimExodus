@@ -99,9 +99,10 @@ namespace RimExodus
 
         private static bool ShouldHide(Map map)
         {
-            return SeamlessDormancyManager.IsDormant(map) ||
-                (HideEmptyColonistBarGroups.Enabled && !map.IsPlayerHome &&
-                 map.mapPawns.SpawnedPawnsInFaction(Faction.OfPlayer).Count == 0);
+            return SeamlessDormancyManager.IsDormant(map)
+                || (HideEmptyColonistBarGroups.Enabled
+                    && HideEmptyColonistBarGroups.ShouldHideEmpty(map,
+                        HideEmptyColonistBarGroups.IncludeCurrentEmptyMap));
         }
     }
 }

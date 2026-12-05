@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <LanguageData>
   <!-- Seamless tile border zone: player cannot build within N cells of the polygon edge to prevent seam-stranding exploits. -->
   <RimExodus_BorderNoBuild>Cannot build in the seamless tile border zone.</RimExodus_BorderNoBuild>
@@ -42,7 +42,9 @@ Far-away maps still rest to save performance, and a map you put to sleep by hand
 
 Deleting a map by hand from the world map still works.</RimExodus_SettingsHomeRingTip>
   <RimExodus_SettingsHideEmptyMapsLabel>Hide map groups with nobody on them</RimExodus_SettingsHideEmptyMapsLabel>
-  <RimExodus_SettingsHideEmptyMapsTip>When on, the colonist bar stops drawing a group box for maps that have no one of yours on them (only your home is kept; an empty map you are currently viewing is hidden too). The maps still exist and can still be entered from the world map; they just stop taking up bar space.\n\nWhen off, every map gets a group box again, like vanilla. Default: ON.</RimExodus_SettingsHideEmptyMapsTip>
+  <RimExodus_SettingsHideEmptyMapsTip>In Endless world mode this automatically turns on "Hide empty colonist bar groups" in the global control bar — it is the same filter; this option only decides whether Endless world flips it on for you, there is no second implementation.\n\nWhen on: the colonist bar stops drawing group boxes for non-home maps that hold none of your pawns. Player homes (including temporarily empty ones) are always kept; whether the map you are currently viewing is hidden is decided by the next option. When off: Endless world no longer turns it on automatically and the control-bar toggle decides on its own.\n\nDefault: ON.</RimExodus_SettingsHideEmptyMapsTip>
+  <RimExodus_SettingsHideEmptyCurrentLabel>Hide the empty group of the empty map you are viewing</RimExodus_SettingsHideEmptyCurrentLabel>
+  <RimExodus_SettingsHideEmptyCurrentTip>When on, if the map you are currently viewing is an empty neighbor map with none of your pawns, the colonist bar does not keep an empty group box for it either (prevents the box flashing in when you step into an empty map and disappearing again when focus follows back). Player homes are always kept.\n\nOnly applies while the empty-group filter itself is active (the option above or the control-bar toggle). When off, the map you are viewing always keeps its group box.\n\nDefault: ON.</RimExodus_SettingsHideEmptyCurrentTip>
   <RimExodus_SettingsAutoRingLabel>Prepare the maps around you: {0} ring(s)</RimExodus_SettingsAutoRingLabel>
   <RimExodus_SettingsAutoRingTip>When on, this many rings of neighboring maps are prepared in advance around the map you are on (0 = none).
 
@@ -181,7 +183,7 @@ Turn on only the module relevant to the problem you are investigating (or that a
   <!-- PlaySettings global controls toggle (2026-08, immersive mode). -->
   <RimExodus_SeamBandToggleTooltip>Show the seam band and allow leaving the map as a caravan through it.\n\nTurn OFF for immersive mode (screenshots / travel videos): the green seam band and its outline are hidden, and pawns can no longer leave through the seam to form a caravan - walking across seams to neighboring maps still works normally.\n\nNot intended for regular play: while OFF you cannot deliberately leave a map as a caravan either, and the seam area still has its usual building restrictions.</RimExodus_SeamBandToggleTooltip>
 
-  <RimExodus_ColonistBarToggleTooltip>Hide empty colonist bar groups.\n\nTurn ON to hide the colonist bar groups of maps that hold no player pawns (the vanilla bar draws a clickable empty frame for every map, which clutters the bar in a seamless world with many loaded maps). Player home maps are always kept, even when temporarily empty.\n\nDefault: OFF (vanilla behavior).</RimExodus_ColonistBarToggleTooltip>
+  <RimExodus_ColonistBarToggleTooltip>Hide empty colonist bar groups.\n\nTurn ON to hide the colonist bar groups of maps that hold no player pawns (the vanilla bar draws a clickable empty frame for every map, which clutters the bar in a seamless world with many loaded maps). Player home maps (including temporarily empty ones) are always kept; in Endless world mode the empty map you are viewing is hidden by default (can be turned off there).\n\nEndless world mode turns this on automatically (see the Endless world settings page).\n\nDefault: OFF (vanilla behavior).</RimExodus_ColonistBarToggleTooltip>
 
   <!-- World map tile gizmos (2026-08): manual dormancy / delete. -->
   <RimExodus_SleepTileMap>Sleep this map</RimExodus_SleepTileMap>
